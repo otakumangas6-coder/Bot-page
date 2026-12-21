@@ -1,54 +1,67 @@
 const express = require('express');
-const bodyParser = require('body-parser');
+const crypto = require('crypto');
 const fs = require('fs');
 const { handleMessage, setupCommands } = require('./handles/handleMessage');
 const { handlePostback } = require('./handles/handlePostback');
 
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || 'pagebot';
+const PAGE_ACCESS_TOKEN =
+  process.env.PAGE_ACCESS_TOKEN || fs.readFileSync('token.txt', 'utf8').trim();
+const APP_SECRET = process.env.APP_SECRET;
+
+if (!APP_SECRET) {
+  console.error('Variable APP_SECRET manquante');
+  process.exit(1);
+}
+
 const app = express();
-app.use(bodyParser.json());
+// On garde le corps brut pour vérifier la signature de Meta
+app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 
-const VERIFY_TOKEN = 'pagebot';
+function signatureValide(req) {
+  const recue = Buffer.from(req.get('x-hub-signature-256') || '');
+  const attendue = Buffer.from(
+    'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(req.rawBody || '').digest('hex')
+  );
+  return recue.length === attendue.length && crypto.timingSafeEqual(recue, attendue);
+}
 
-const PAGE_ACCESS_TOKEN = fs.readFileSync('token.txt', 'utf8').trim();
+// Évite qu'une erreur dans un handler fasse planter le bot
+function executer(fn) {
+  Promise.resolve().then(fn).catch((err) => console.error(err));
+}
 
 app.get('/webhook', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
-  const challenge = req.query['hub.challenge'];
 
-  if (mode && token) {
-    if (mode === 'subscribe' && token === VERIFY_TOKEN) {
-      console.log('WEBHOOK_VERIFIED');
-      res.status(200).send(challenge);
-    } else {
-      res.sendStatus(403);
-    }
+  if (mode === 'subscribe' && token === VERIFY_TOKEN) {
+    console.log('WEBHOOK_VERIFIED');
+    return res.status(200).send(req.query['hub.challenge']);
   }
+  res.sendStatus(403);
 });
 
 app.post('/webhook', (req, res) => {
-  const body = req.body;
+  if (!signatureValide(req)) return res.sendStatus(401);
+  if (req.body.object !== 'page') return res.sendStatus(404);
 
-  if (body.object === 'page') {
-    body.entry.forEach(entry => {
-      entry.messaging.forEach(event => {
-        if (event.message) {
-          handleMessage(event, PAGE_ACCESS_TOKEN);
-        } else if (event.postback) {
-          handlePostback(event, PAGE_ACCESS_TOKEN);
-        }
-      });
+  res.status(200).send('EVENT_RECEIVED');
 
-      setupCommands(PAGE_ACCESS_TOKEN);
-    });
-
-    res.status(200).send('EVENT_RECEIVED');
-  } else {
-    res.sendStatus(404);
+  for (const entry of req.body.entry || []) {
+    for (const event of entry.messaging || []) {
+      if (event.message) {
+        executer(() => handleMessage(event, PAGE_ACCESS_TOKEN));
+      } else if (event.postback) {
+        executer(() => handlePostback(event, PAGE_ACCESS_TOKEN));
+      }
+    }
   }
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
+  // Une seule fois au démarrage, plus à chaque message
+  executer(() => setupCommands(PAGE_ACCESS_TOKEN));
 });
